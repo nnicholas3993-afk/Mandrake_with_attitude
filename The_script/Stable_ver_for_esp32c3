@@ -1,0 +1,156 @@
+#include "DFRobotDFPlayerMini.h"
+
+// =========================================================================
+//  USER SETTINGS - ESP32-C3 SUPER MINI VERSION
+// =========================================================================
+
+// 1. Testing & Debug Settings
+const bool ENABLE_SERIAL_DEBUG     = true;   // Set to false once done testing
+const unsigned long DEBUG_INTERVAL = 1000;   // Print status every 1 second
+
+// 2. Moisture Thresholds & Debounce (ESP32 12-bit ADC: 0 = soaked, 4095 = bone dry)
+const int DRY_THRESHOLD           = 3000;    // Soil reading at or above this latches "dry" mode
+const int WET_THRESHOLD           = 2200;    // Soil reading at or below this clears "dry" mode
+const int CONFIRM_READINGS_NEEDED = 3;       // Consecutive checks needed before switching state
+
+// 3. Hardcoded Audio Settings & Track Numbers (Inside /mp3/ folder: 0001.mp3, etc.)
+const int VOLUME_LEVEL    = 25;     // Speaker volume (0 to 30)
+const int DRY_TRACK_START = 1;      // First "thirsty / screaming" track
+const int DRY_TRACK_END   = 2;      // Last "thirsty / screaming" track
+const int WET_TRACK_START = 3;      // First "thank you / watered" track
+const int WET_TRACK_END   = 4;      // Last "thank you / watered" track
+
+// 4. Timing Settings (in milliseconds)
+const unsigned long DRY_REMINDER_INTERVAL = 7200000UL; // 2 hours
+const unsigned long SENSOR_CHECK_DELAY    = 1000;      // Check soil once per second
+
+// 5. ESP32-C3 Pin Assignments (Matches your working wiring)
+const int MOISTURE_PIN = 2;         // GPIO 2 (ADC1) -> Connects to LM393 A0
+const int DFPLAYER_RX  = 20;        // GPIO 20 -> Connects to TX on DFPlayer Mini
+const int DFPLAYER_TX  = 21;        // GPIO 21 -> Connects to RX on DFPlayer Mini
+
+// =========================================================================
+//  SYSTEM VARIABLES - DO NOT EDIT BELOW THIS LINE
+// =========================================================================
+
+DFRobotDFPlayerMini myDFPlayer;
+
+bool isDry = false;
+int dryConfirmCount = 0;
+int wetConfirmCount = 0;
+
+unsigned long lastScreamTime = 0;
+unsigned long lastDebugTime  = 0;
+
+// Averages 5 rapid ADC samples to smooth out electrical noise
+int readSmoothMoisture() {
+  long sum = 0;
+  for (int i = 0; i < 5; i++) {
+    sum += analogRead(MOISTURE_PIN);
+    delay(5);
+  }
+  return (int)(sum / 5);
+}
+
+void setup() {
+  if (ENABLE_SERIAL_DEBUG) {
+    Serial.begin(115200);
+    delay(1500); // Give native USB Serial a moment to connect
+    Serial.println("=== Screaming Plant (ESP32-C3) Debug Mode ON ===");
+  }
+
+  // Start hardware Serial1 on GPIO 20 (RX) and GPIO 21 (TX) at 9600 baud
+  Serial1.begin(9600, SERIAL_8N1, DFPLAYER_RX, DFPLAYER_TX);
+
+  if (!myDFPlayer.begin(Serial1, true, false)) {
+    if (ENABLE_SERIAL_DEBUG) {
+      Serial.println("ERROR: Check DFPlayer wiring or SD card.");
+    }
+    while (true);
+  }
+
+  myDFPlayer.volume(constrain(VOLUME_LEVEL, 0, 30));
+  delay(1000); // Allow DFPlayer amplifier to settle before first playback
+  randomSeed(esp_random());
+
+  if (ENABLE_SERIAL_DEBUG) {
+    Serial.print("DFPlayer Online | Volume: ");
+    Serial.print(VOLUME_LEVEL);
+    Serial.print("/30 | Files found: ");
+    Serial.println(myDFPlayer.readFileCounts());
+    Serial.println("Monitoring soil...\n");
+  }
+}
+
+void loop() {
+  int moistureValue = readSmoothMoisture();
+  unsigned long currentTime = millis();
+
+  // 1. SOIL IS DRY -> Confirm 3 readings, latch dry mode, scream every 2 hours
+  if (moistureValue >= DRY_THRESHOLD) {
+    wetConfirmCount = 0;
+    dryConfirmCount++;
+
+    if (dryConfirmCount >= CONFIRM_READINGS_NEEDED) {
+      if (!isDry || (currentTime - lastScreamTime >= DRY_REMINDER_INTERVAL)) {
+        isDry = true;
+        lastScreamTime = currentTime;
+
+        int screamTrack = random(DRY_TRACK_START, DRY_TRACK_END + 1);
+        myDFPlayer.playMp3Folder(screamTrack);
+
+        if (ENABLE_SERIAL_DEBUG) {
+          Serial.print(">>> EVENT: Soil DRY (");
+          Serial.print(moistureValue);
+          Serial.print(") -> Playing Scream Track #");
+          Serial.println(screamTrack);
+        }
+      }
+    }
+  }
+  // 2. PLANT JUST GOT WATERED -> Confirm 3 wet readings, unlatch dry mode, play water track
+  else if (moistureValue <= WET_THRESHOLD) {
+    dryConfirmCount = 0;
+    wetConfirmCount++;
+
+    if (isDry && wetConfirmCount >= CONFIRM_READINGS_NEEDED) {
+      isDry = false;
+
+      int happyTrack = random(WET_TRACK_START, WET_TRACK_END + 1);
+      myDFPlayer.playMp3Folder(happyTrack);
+
+      if (ENABLE_SERIAL_DEBUG) {
+        Serial.print(">>> EVENT: Soil WATERED (");
+        Serial.print(moistureValue);
+        Serial.print(") -> Playing Happy Track #");
+        Serial.println(happyTrack);
+      }
+    }
+  }
+  // 3. MIDDLE ZONE (2201–2999) -> Stay latched in whatever state it was already in
+  else {
+    dryConfirmCount = 0;
+    wetConfirmCount = 0;
+  }
+
+  // 4. SERIAL MONITOR TESTING OUTPUT
+  if (ENABLE_SERIAL_DEBUG && (currentTime - lastDebugTime >= DEBUG_INTERVAL)) {
+    lastDebugTime = currentTime;
+
+    Serial.print("Moisture: ");
+    Serial.print(moistureValue);
+    Serial.print(" | State: ");
+    Serial.print(isDry ? "DRY [LATCHED]" : "MOIST [HAPPY]");
+
+    if (isDry) {
+      unsigned long elapsed = currentTime - lastScreamTime;
+      unsigned long secondsLeft = (elapsed < DRY_REMINDER_INTERVAL) ? (DRY_REMINDER_INTERVAL - elapsed) / 1000 : 0;
+      Serial.print(" | Next scream in: ");
+      Serial.print(secondsLeft);
+      Serial.print("s");
+    }
+    Serial.println();
+  }
+
+  delay(SENSOR_CHECK_DELAY);
+}
